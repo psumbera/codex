@@ -5,6 +5,7 @@
 //! - in a remote environment, that means the remote runtime after the
 //!   orchestrator has forwarded `http/request` over JSON-RPC
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use codex_app_server_protocol::JSONRPCErrorError;
@@ -45,17 +46,23 @@ pub(crate) struct PendingReqwestHttpBodyStream {
 /// Validates `http/request` parameters and runs the actual `reqwest` call used
 /// by the exec-server route and the local [`HttpClient`] backend.
 pub(crate) struct ReqwestHttpRequestRunner {
-    client: reqwest::Client,
+    timeout_ms: Option<u64>,
 }
 
 impl ReqwestHttpClient {
-    fn build_client(timeout_ms: Option<u64>) -> Result<reqwest::Client, ExecServerError> {
-        let builder = match timeout_ms {
+    fn build_client(
+        timeout_ms: Option<u64>,
+        url: &Url,
+    ) -> Result<reqwest::Client, ExecServerError> {
+        let mut builder = match timeout_ms {
             None => reqwest::Client::builder(),
             Some(timeout_ms) => {
                 reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms))
             }
         };
+        if request_matches_no_proxy(url) {
+            builder = builder.no_proxy();
+        }
         build_reqwest_client_with_custom_ca(builder)
             .map_err(|error| ExecServerError::HttpRequest(error.to_string()))
     }
@@ -67,8 +74,7 @@ impl HttpClient for ReqwestHttpClient {
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<HttpRequestResponse, ExecServerError>> {
         async move {
-            let runner = ReqwestHttpRequestRunner::new(params.timeout_ms)
-                .map_err(|error| ExecServerError::HttpRequest(error.message))?;
+            let runner = ReqwestHttpRequestRunner::new(params.timeout_ms);
             let (response, _) = runner
                 .run(HttpRequestParams {
                     stream_response: false,
@@ -86,8 +92,7 @@ impl HttpClient for ReqwestHttpClient {
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>> {
         async move {
-            let runner = ReqwestHttpRequestRunner::new(params.timeout_ms)
-                .map_err(|error| ExecServerError::HttpRequest(error.message))?;
+            let runner = ReqwestHttpRequestRunner::new(params.timeout_ms);
             let (response, pending_stream) = runner
                 .run(HttpRequestParams {
                     stream_response: true,
@@ -110,10 +115,8 @@ impl HttpClient for ReqwestHttpClient {
 }
 
 impl ReqwestHttpRequestRunner {
-    pub(crate) fn new(timeout_ms: Option<u64>) -> Result<Self, JSONRPCErrorError> {
-        let client = ReqwestHttpClient::build_client(timeout_ms)
-            .map_err(|error| internal_error(error.to_string()))?;
-        Ok(Self { client })
+    pub(crate) fn new(timeout_ms: Option<u64>) -> Self {
+        Self { timeout_ms }
     }
 
     pub(crate) async fn run(
@@ -135,7 +138,9 @@ impl ReqwestHttpRequestRunner {
         }
 
         let headers = Self::build_headers(params.headers)?;
-        let mut request = self.client.request(method, url).headers(headers);
+        let client = ReqwestHttpClient::build_client(self.timeout_ms, &url)
+            .map_err(|error| internal_error(error.to_string()))?;
+        let mut request = client.request(method, url).headers(headers);
         if let Some(body) = params.body {
             request = request.body(body.into_inner());
         }
@@ -263,5 +268,225 @@ impl ReqwestHttpRequestRunner {
                 })
             })
             .collect()
+    }
+}
+
+fn request_matches_no_proxy(url: &Url) -> bool {
+    let Some(no_proxy) = configured_no_proxy() else {
+        return false;
+    };
+    no_proxy_list_matches_url(&no_proxy, url)
+}
+
+fn configured_no_proxy() -> Option<String> {
+    ["NO_PROXY", "no_proxy"].into_iter().find_map(|key| {
+        let value = std::env::var(key).ok()?;
+        if value.trim().is_empty() {
+            return None;
+        }
+        Some(value)
+    })
+}
+
+fn no_proxy_list_matches_url(no_proxy: &str, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = normalize_no_proxy_host(host);
+    if host.is_empty() {
+        return false;
+    }
+
+    let host_ip = host.parse::<IpAddr>().ok();
+    let port = url.port_or_known_default();
+    no_proxy
+        .split(',')
+        .any(|entry| no_proxy_entry_matches_url(entry, &host, host_ip, port))
+}
+
+fn no_proxy_entry_matches_url(
+    entry: &str,
+    host: &str,
+    host_ip: Option<IpAddr>,
+    port: Option<u16>,
+) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    if entry == "*" {
+        return true;
+    }
+
+    let (entry_host, entry_port) = split_no_proxy_port(entry);
+    if entry_port.is_some() && entry_port != port {
+        return false;
+    }
+
+    let entry_host = normalize_no_proxy_host(entry_host);
+    if entry_host.is_empty() {
+        return false;
+    }
+
+    if let Some((network, prefix)) = parse_no_proxy_cidr(&entry_host) {
+        return host_ip.is_some_and(|ip| ip_matches_cidr(ip, network, prefix));
+    }
+
+    let entry_host = entry_host.strip_prefix('.').unwrap_or(&entry_host);
+    host == entry_host || host.ends_with(&format!(".{entry_host}"))
+}
+
+fn normalize_no_proxy_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(&['[', ']'][..])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn split_no_proxy_port(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[')
+        && let Some((host, rest)) = rest.split_once(']')
+    {
+        if let Some(port) = rest.strip_prefix(':').and_then(parse_no_proxy_port) {
+            return (host, Some(port));
+        }
+        if rest.is_empty() {
+            return (host, None);
+        }
+    }
+
+    let Some((host, port)) = entry.rsplit_once(':') else {
+        return (entry, None);
+    };
+    if host.contains(':') {
+        return (entry, None);
+    }
+    let Some(port) = parse_no_proxy_port(port) else {
+        return (entry, None);
+    };
+    (host, Some(port))
+}
+
+fn parse_no_proxy_port(port: &str) -> Option<u16> {
+    if port.is_empty() {
+        return None;
+    }
+    port.parse().ok()
+}
+
+fn parse_no_proxy_cidr(entry: &str) -> Option<(IpAddr, u8)> {
+    let (network, prefix) = entry.split_once('/')?;
+    let network = network.parse::<IpAddr>().ok()?;
+    let prefix = prefix.parse::<u8>().ok()?;
+    match network {
+        IpAddr::V4(_) if prefix <= 32 => Some((network, prefix)),
+        IpAddr::V6(_) if prefix <= 128 => Some((network, prefix)),
+        _ => None,
+    }
+}
+
+fn ip_matches_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
+    match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(network)) => {
+            let mask = prefix_mask_u32(prefix);
+            u32::from(ip) & mask == u32::from(network) & mask
+        }
+        (IpAddr::V6(ip), IpAddr::V6(network)) => {
+            let mask = prefix_mask_u128(prefix);
+            u128::from(ip) & mask == u128::from(network) & mask
+        }
+        _ => false,
+    }
+}
+
+fn prefix_mask_u32(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn prefix_mask_u128(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+#[cfg(test)]
+mod no_proxy_tests {
+    use std::error::Error;
+
+    use super::no_proxy_list_matches_url;
+    use reqwest::Url;
+
+    #[test]
+    fn no_proxy_matches_exact_host() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("https://service.example.com/path")?;
+
+        assert!(no_proxy_list_matches_url("service.example.com", &url));
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_proxy_matches_parent_domain() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("https://service.example.com/path")?;
+
+        assert!(no_proxy_list_matches_url(".example.com", &url));
+        assert!(no_proxy_list_matches_url("example.com", &url));
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_proxy_rejects_partial_suffix() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("https://notexample.com/path")?;
+
+        assert!(!no_proxy_list_matches_url("example.com", &url));
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_proxy_respects_optional_port() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("https://service.example.com/path")?;
+
+        assert!(no_proxy_list_matches_url("service.example.com:443", &url));
+        assert!(!no_proxy_list_matches_url("service.example.com:8443", &url));
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_proxy_matches_ipv4_cidr() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("http://10.1.2.3/path")?;
+
+        assert!(no_proxy_list_matches_url("10.0.0.0/8", &url));
+        assert!(!no_proxy_list_matches_url("192.168.0.0/16", &url));
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_proxy_matches_ipv6_cidr() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("http://[fd00::1]/path")?;
+
+        assert!(no_proxy_list_matches_url("fd00::/8", &url));
+        assert!(!no_proxy_list_matches_url("2001:db8::/32", &url));
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_proxy_matches_bracketed_ipv6_with_port() -> Result<(), Box<dyn Error>> {
+        let url = Url::parse("http://[fd00::1]:8080/path")?;
+
+        assert!(no_proxy_list_matches_url("[fd00::1]:8080", &url));
+        assert!(!no_proxy_list_matches_url("[fd00::1]:8081", &url));
+
+        Ok(())
     }
 }
